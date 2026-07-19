@@ -43,6 +43,13 @@ const MAX_STREAMING_BODY: usize = 32 * 1024 * 1024;
 /// catching genuinely stuck streams.
 const CHUNK_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+const ACCEPT_RETRY_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+const ACCEPT_RETRY_MAX_DELAY: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn next_accept_retry_delay(current: std::time::Duration) -> std::time::Duration {
+    current.saturating_mul(2).min(ACCEPT_RETRY_MAX_DELAY)
+}
+
 /// Result of a proxy CONNECT policy decision.
 struct ConnectDecision {
     action: NetworkAction,
@@ -189,9 +196,11 @@ impl ProxyHandle {
         }
 
         let join = tokio::spawn(async move {
+            let mut accept_retry_delay = ACCEPT_RETRY_INITIAL_DELAY;
             loop {
                 match listener.accept().await {
                     Ok((stream, _addr)) => {
+                        accept_retry_delay = ACCEPT_RETRY_INITIAL_DELAY;
                         let opa = opa_engine.clone();
                         let cache = identity_cache.clone();
                         let spid = entrypoint_pid.clone();
@@ -231,10 +240,14 @@ impl ProxyHandle {
                             .activity(ActivityId::Fail)
                             .severity(SeverityId::Low)
                             .status(StatusId::Failure)
-                            .message(format!("Proxy accept error: {err}"))
+                            .message(format!(
+                                "Proxy accept error: {err}; retrying in {}ms",
+                                accept_retry_delay.as_millis()
+                            ))
                             .build();
                         ocsf_emit!(event);
-                        break;
+                        tokio::time::sleep(accept_retry_delay).await;
+                        accept_retry_delay = next_accept_retry_delay(accept_retry_delay);
                     }
                 }
             }
@@ -3382,6 +3395,17 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::sync::Arc;
+
+    #[test]
+    fn accept_retry_delay_backs_off_and_caps() {
+        let mut delay = ACCEPT_RETRY_INITIAL_DELAY;
+        let expected = [200, 400, 800, 1_600, 3_200, 5_000, 5_000];
+
+        for expected_ms in expected {
+            delay = next_accept_retry_delay(delay);
+            assert_eq!(delay, std::time::Duration::from_millis(expected_ms));
+        }
+    }
 
     fn websocket_l7_config(
         protocol: crate::l7::L7Protocol,
